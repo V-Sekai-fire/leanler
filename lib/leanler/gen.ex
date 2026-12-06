@@ -22,8 +22,7 @@ defmodule Leanler.Gen do
   `Except.ok v` answers `{:ok, v}` and `Except.error message` answers `{:error, message}`, the
   message a binary. Leanler's own refusals stay atoms, so the two never collide.
 
-  The C node carries a `:binary` as an `ei` binary (`ERL_BINARY_EXT`) in both directions, and it
-  exits on a Lean `panic!`, so a panic costs that process and never a wrong answer.
+  The C node carries a `:binary` as an `ei` binary (`ERL_BINARY_EXT`) in both directions.
   """
 
   alias Leanler.Config
@@ -265,9 +264,6 @@ defmodule Leanler.Gen do
         fprintf(stderr, "leanler: Lean initialization failed\\n");
         return 3;
       }
-      /* Lean's panic! returns a default value and goes on, which would be a wrong answer sent
-         back as {ok, _}. In its own process the safe answer is to stop; the owner restarts it. */
-      lean_set_exit_on_panic(true);
       ei_init();
       ei_cnode ec;
       if (ei_connect_xinit(&ec, at + 1, alive, thisnode, NULL, cookie, 0) < 0) {

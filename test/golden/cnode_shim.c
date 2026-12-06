@@ -287,9 +287,6 @@ int main(int argc, char **argv) {
     fprintf(stderr, "leanler: Lean initialization failed\n");
     return 3;
   }
-  /* Lean's panic! returns a default value and goes on, which would be a wrong answer sent
-     back as {ok, _}. In its own process the safe answer is to stop; the owner restarts it. */
-  lean_set_exit_on_panic(true);
   ei_init();
   ei_cnode ec;
   if (ei_connect_xinit(&ec, at + 1, alive, thisnode, NULL, cookie, 0) < 0) {
