@@ -63,11 +63,11 @@ exports: [
   run: [symbol: "kernel_run", args: [:binary], returns: {:except, :binary}]
 ]
 
-iex> Kernel.Native.run(<<0x02, "space", 0x00, 0xFF>>)
+iex> Solver.Native.run(<<0x02, "space", 0x00, 0xFF>>)
 {:ok, <<0x15, 0x01>>}
-iex> Kernel.Native.run(looping_goal)
+iex> Solver.Native.run(looping_goal)
 {:error, "fuel_exhausted"}
-iex> Kernel.Native.run(~c"not a binary")
+iex> Solver.Native.run(~c"not a binary")
 {:error, :badarg}
 ```
 
@@ -84,7 +84,7 @@ iex> Kernel.Native.run(~c"not a binary")
 A `Nat` result of 2^63 or more is `{:error, :nat_too_large}`. A `UInt64` wraps as it does in Lean.
 
 Use `:binary` for bytes that may not be UTF-8: 0x00, 0xFF and invalid UTF-8 cross exactly. A
-`:string` argument is decoded by Lean, which replaces invalid UTF-8. The C node carries a `:binary`
+`:string` argument is decoded by Lean, which replaces invalid UTF-8 with U+FFFD. The C node carries a `:binary`
 as an `ei` binary (`ERL_BINARY_EXT`) both ways, never as a string. A bitstring that is not a whole
 number of bytes, a charlist or an iolist is `{:error, :badarg}`.
 
@@ -138,7 +138,7 @@ Requires elan (`lake` and `lean` on `PATH`), a C compiler, Elixir 1.18+, and OTP
 - A C node call carries its arguments in one distribution message. The VM stops with "Absurdly
   large distribution output data buffer" at 2 GiB, and `ei` reads a binary's size as an `int`,
   so keep one call well below 2 GiB. Measured on Linux x86-64, `echo` of a 1 GiB binary took
-  3.4 s in a C node and 16 s in a NIF; 512 MiB took under 3 s in each. `Leanler.CNode.call/4`
+  7 s in a NIF and 9 s in a C node; 512 MiB took under 3 s in each. `Leanler.CNode.call/4`
   times out after 30 s by default.
 - Lean runs with the runtime module initialised, not the full `lean_initialize`. Code that
   needs the elaborator (`Lean.Environment`, `Lean.Elab`) is not supported.
@@ -162,7 +162,7 @@ against the real NIF and the real C node.
 
 | Kind | File | What it pins |
 | ---- | ---- | ------------ |
-| **Golden** | `test/golden_test.exs`, `test/golden/` | The generated NIF and C node shims for a fixed config, byte for byte. A table of 47 calls with exact answers, run against both builds. |
+| **Golden** | `test/golden_test.exs`, `test/golden/` | The generated NIF and C node shims for a fixed config, byte for byte. A table of 51 calls with exact answers, run against both builds. |
 | **Binary** | `test/binary_test.exs` | On both builds: the empty binary, all 256 byte values, invalid UTF-8 and 1 MB round-trip exactly; a non-binary is `{:error, :badarg}`; a fallible result is `{:ok, _}` or `{:error, message}`. `test/e2e_test.exs` adds that a Lean panic stops only its C node, and its supervisor restarts it. |
 | **Invariant** | `test/invariant_test.exs` | [StreamData](https://hex.pm/packages/stream_data) properties, on both builds: `UInt64` wraps, `greet` returns the input byte for byte (valid UTF-8, NUL, 4-byte code points), a `ByteArray` crosses byte for byte both ways and Lean reads every byte, a fallible result is exact or names its error, `Nat` doubles exactly or says `:nat_too_large` at 2^63, a bad argument is `{:error, :badarg}` and does not poison the next call, and the NIF and C node agree. On the generator: every export is bound, braces balance, output is deterministic and never raises into the VM, name mangling is C-safe and injective, `Config.parse` never raises. |
 | **Control** | `test/control_test.exs` | The checks can fail. The reference passes every invariant. Each invariant has a planted wrong implementation and must catch it. The generators must reach 0, 2^64-1, multi-byte text, NUL, 0xFF, all 256 byte values and invalid UTF-8. A changed golden expectation, a wrong implementation and a one-character change to a shim are each reported. |
