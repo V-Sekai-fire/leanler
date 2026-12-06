@@ -9,7 +9,7 @@ defmodule Leanler.E2ETest do
   # The NIF module is compiled by the test itself, after this file.
   @compile {:no_warn_undefined, Leanler.E2ETest.Native}
 
-  # `panics` is bound here only: a panic stops the node that runs it.
+  # `panics` is bound here only, so the shared fixture node never prints a panic.
   @exports Leanler.Fixture.exports() ++
              [panics: [symbol: "fixture_panics", args: [:binary], returns: :binary]]
 
@@ -109,7 +109,7 @@ defmodule Leanler.E2ETest do
   end
 
   @tag :capture_log
-  test "a Lean panic in a C node costs that node only, and its supervisor restarts it" do
+  test "a Lean panic in a C node answers Lean's default value, and the node keeps serving" do
     build = tmp("panic_build")
     priv = tmp("panic_priv")
     assert {:ok, :built} = Build.run(config(:cnode), app: :e2e, build_path: build, priv: priv, log: fn _ -> :ok end)
@@ -117,19 +117,16 @@ defmodule Leanler.E2ETest do
     if not Node.alive?(), do: {:ok, _} = Node.start(:leanler_e2e, :shortnames)
     exe = Path.join(priv, Build.cnode_basename(:e2e))
     name = :leanler_e2e_panicking_node
-    child = %{id: name, start: {Leanler.CNode, :start_link, [exe, [name: name]]}}
-    {:ok, supervisor} = Supervisor.start_link([child], strategy: :one_for_one)
+    {:ok, node} = Leanler.CNode.start_link(exe, name: name)
 
     call = &Leanler.CNode.call(name, &1, &2)
-    first = Process.whereis(name)
+    # panic! returns `default`, and the default ByteArray is empty
+    assert {:ok, <<>>} = call.(:panics, [<<1, 2, 3>>])
     assert {:ok, <<0xFF, 0>>} = call.(:reverse, [<<0, 0xFF>>])
-    assert {:error, :noproc} = call.(:panics, [<<1, 2, 3>>])
-
-    assert eventually(fn -> Process.whereis(name) not in [nil, first] end)
+    assert {:ok, <<>>} = call.(:panics, [<<>>])
+    assert Process.whereis(name) == node
     assert {:ok, <<0, 0xFF>>} = call.(:echo, [<<0, 0xFF>>])
-    assert {:ok, 3} = Leanler.Fixture.cnode(:add, [1, 2])
-    assert {:ok, 3} = Leanler.Fixture.nif(:add, [1, 2])
-    Supervisor.stop(supervisor)
+    GenServer.stop(node)
   end
 
   test "a missing module is reported by name, not as a crash" do

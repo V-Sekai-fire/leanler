@@ -104,8 +104,8 @@ defmodule LeanlerTest do
       refute cnode =~ ~r/ei_(x_)?encode_string/
     end
 
-    test "only the C node exits on a Lean panic", %{config: c, roots: r} do
-      assert Gen.cnode(c, r) =~ "lean_set_exit_on_panic(true);"
+    test "neither shim changes what a Lean panic does", %{config: c, roots: r} do
+      refute Gen.cnode(c, r) =~ "lean_set_exit_on_panic"
       refute Gen.nif(c, r) =~ "lean_set_exit_on_panic"
     end
 
