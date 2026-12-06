@@ -15,12 +15,16 @@ defmodule Leanler.Config do
       of another package is `{"taskweft", "Planner.Types"}`. Importing modules are initialized
       by their importer, so naming the leaves that hold your exports is enough. Required.
     * `:exports` - a keyword list, `name: [symbol: "c_symbol", args: [types], returns: type]`.
-      Types are `:string`, `:nat` (a non-negative integer below 2^64), `:u64` and `:bool`.
+      Types are `:string`, `:binary` (raw bytes, a Lean `ByteArray`), `:nat` (a non-negative
+      integer below 2^64), `:u64` and `:bool`. A result may also be `{:except, :binary}` or
+      `{:except, :string}`, a Lean `Except String _`, which answers `{:error, message}` with
+      Lean's message as a binary.
     * `:dirty` - run NIF calls on the dirty CPU schedulers. Default `true`.
     * `:cc` - the C compiler. Default `"cc"`.
   """
 
-  @types [:string, :nat, :u64, :bool]
+  @types [:string, :binary, :nat, :u64, :bool]
+  @fallible_results [{:except, :binary}, {:except, :string}]
 
   @enforce_keys [:mode, :lake_dir, :package, :modules, :exports]
   defstruct [
@@ -34,18 +38,23 @@ defmodule Leanler.Config do
     cc: "cc"
   ]
 
-  @type type :: :string | :nat | :u64 | :bool
+  @type type :: :string | :binary | :nat | :u64 | :bool
+  @type result_type :: type() | {:except, :binary | :string}
   @type export :: %{
           name: atom(),
           symbol: String.t(),
           args: [type()],
-          returns: type()
+          returns: result_type()
         }
   @type t :: %__MODULE__{}
 
   @doc "The Lean-side types an export may use."
   @spec types() :: [type()]
   def types, do: @types
+
+  @doc "The types an export may return: every argument type, and the fallible results."
+  @spec result_types() :: [result_type()]
+  def result_types, do: @types ++ @fallible_results
 
   @doc """
   Validates a keyword list.
@@ -139,8 +148,8 @@ defmodule Leanler.Config do
       not (is_list(args) and Enum.all?(args, &(&1 in @types))) ->
         {:error, "leanler: export #{name} :args must be drawn from #{inspect(@types)}"}
 
-      returns not in @types ->
-        {:error, "leanler: export #{name} :returns must be one of #{inspect(@types)}"}
+      returns not in @types and returns not in @fallible_results ->
+        {:error, "leanler: export #{name} :returns must be one of #{inspect(@types ++ @fallible_results)}"}
 
       true ->
         {:ok, %{name: name, symbol: symbol, args: args, returns: returns}}

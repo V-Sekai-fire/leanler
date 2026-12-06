@@ -16,8 +16,25 @@ extern uint64_t golden_add(uint64_t , uint64_t );
 extern lean_object *golden_greet(lean_object *);
 extern lean_object *golden_scale(lean_object *, uint8_t );
 extern lean_object *golden_version(void);
+extern lean_object *golden_pack(lean_object *, uint64_t , lean_object *);
+extern lean_object *golden_unpack(lean_object *);
+extern lean_object *golden_name(lean_object *);
 extern void lean_initialize_runtime_module(void);
 extern void lean_io_mark_end_initialization(void);
+
+static inline lean_object *leanler_byte_array_from(const void *data, size_t size) {
+  lean_object *bytes = lean_alloc_sarray(1, size, size);
+  if (size > 0) memcpy(lean_sarray_cptr(bytes), data, size);
+  return bytes;
+}
+
+/* Takes the one field of Except.error (tag 0) or Except.ok (tag 1) and releases the box. */
+static inline lean_object *leanler_except_payload(lean_object *result) {
+  lean_object *payload = lean_ctor_get(result, 0);
+  lean_inc(payload);
+  lean_dec(result);
+  return payload;
+}
 
 static int leanler_init_lean(void) {
   static int done = 0;
@@ -85,6 +102,33 @@ static void cn_nat(ei_x_buff *out, lean_object *n) {
   ei_x_encode_ulonglong(out, (unsigned long long)lean_unbox(n));
 }
 
+static inline void cn_byte_array(ei_x_buff *out, lean_object *bytes) {
+  cn_ok_open(out);
+  ei_x_encode_binary(out, lean_sarray_cptr(bytes), (long)lean_sarray_size(bytes));
+  lean_dec(bytes);
+}
+
+static inline void cn_failure(ei_x_buff *out, lean_object *message) {
+  ei_x_encode_tuple_header(out, 2);
+  ei_x_encode_atom(out, "error");
+  ei_x_encode_binary(out, lean_string_cstr(message), (long)(lean_string_size(message) - 1));
+  lean_dec(message);
+}
+
+/* Decodes a binary argument straight into a ByteArray, with no second copy. NULL on a type
+   mismatch. ei reports the size as an int, so 2 GiB - 1 is the ceiling. */
+static inline lean_object *cn_byte_array_argument(const char *buf, int *idx) {
+  int type = 0, size = 0;
+  long length = 0;
+  if (ei_get_type(buf, idx, &type, &size) != 0 || type != ERL_BINARY_EXT || size < 0) return NULL;
+  lean_object *bytes = lean_alloc_sarray(1, (size_t)size, (size_t)size);
+  if (ei_decode_binary(buf, idx, lean_sarray_cptr(bytes), &length) != 0 || length != size) {
+    lean_dec(bytes);
+    return NULL;
+  }
+  return bytes;
+}
+
 /* Reads a binary argument into a NUL-free heap copy. NULL on a type mismatch. */
 static char *cn_binary(const char *buf, int *idx, long *len) {
   int type = 0, size = 0;
@@ -142,6 +186,51 @@ static void cn_version(const char *buf, int idx, int nargs, ei_x_buff *out) {
   cn_string(out, r);
 }
 
+static void cn_pack(const char *buf, int idx, int nargs, ei_x_buff *out) {
+  if (nargs != 3) { cn_error(out, "badarity"); return; }
+  lean_object *a0 = cn_byte_array_argument(buf, &idx);
+  if (a0 == NULL) {  cn_error(out, "badarg"); return; }
+  unsigned long long a1 = 0;
+  if (ei_decode_ulonglong(buf, &idx, &a1) != 0) { lean_dec(a0); cn_error(out, "badarg"); return; }
+  lean_object *a2 = cn_byte_array_argument(buf, &idx);
+  if (a2 == NULL) { lean_dec(a0); cn_error(out, "badarg"); return; }
+  lean_object *l0 = a0;
+  uint64_t l1 = (uint64_t)a1;
+  lean_object *l2 = a2;
+  lean_object *r = golden_pack(l0, l1, l2);
+  cn_byte_array(out, r);
+}
+
+static void cn_unpack(const char *buf, int idx, int nargs, ei_x_buff *out) {
+  if (nargs != 1) { cn_error(out, "badarity"); return; }
+  lean_object *a0 = cn_byte_array_argument(buf, &idx);
+  if (a0 == NULL) {  cn_error(out, "badarg"); return; }
+  lean_object *l0 = a0;
+  lean_object *r = golden_unpack(l0);
+  unsigned tag = lean_obj_tag(r);
+  lean_object *payload = leanler_except_payload(r);
+  switch (tag) {
+  case 0: cn_failure(out, payload); break;
+  default:
+    cn_byte_array(out, payload); break;
+  }
+}
+
+static void cn_name(const char *buf, int idx, int nargs, ei_x_buff *out) {
+  if (nargs != 1) { cn_error(out, "badarity"); return; }
+  lean_object *a0 = cn_byte_array_argument(buf, &idx);
+  if (a0 == NULL) {  cn_error(out, "badarg"); return; }
+  lean_object *l0 = a0;
+  lean_object *r = golden_name(l0);
+  unsigned tag = lean_obj_tag(r);
+  lean_object *payload = leanler_except_payload(r);
+  switch (tag) {
+  case 0: cn_failure(out, payload); break;
+  default:
+    cn_string(out, payload); break;
+  }
+}
+
 
 static void cn_dispatch(const char *fun, const char *buf, int idx, int nargs, ei_x_buff *out) {
   if (strcmp(fun, "add") == 0) return cn_add(buf, idx, nargs, out);
@@ -151,6 +240,12 @@ static void cn_dispatch(const char *fun, const char *buf, int idx, int nargs, ei
   if (strcmp(fun, "scale") == 0) return cn_scale(buf, idx, nargs, out);
 
   if (strcmp(fun, "version") == 0) return cn_version(buf, idx, nargs, out);
+
+  if (strcmp(fun, "pack") == 0) return cn_pack(buf, idx, nargs, out);
+
+  if (strcmp(fun, "unpack") == 0) return cn_unpack(buf, idx, nargs, out);
+
+  if (strcmp(fun, "name") == 0) return cn_name(buf, idx, nargs, out);
 
   cn_error(out, "undef");
 }
@@ -192,6 +287,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "leanler: Lean initialization failed\n");
     return 3;
   }
+  /* Lean's panic! returns a default value and goes on, which would be a wrong answer sent
+     back as {ok, _}. In its own process the safe answer is to stop; the owner restarts it. */
+  lean_set_exit_on_panic(true);
   ei_init();
   ei_cnode ec;
   if (ei_connect_xinit(&ec, at + 1, alive, thisnode, NULL, cookie, 0) < 0) {
