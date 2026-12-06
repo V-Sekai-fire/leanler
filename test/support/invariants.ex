@@ -54,6 +54,45 @@ defmodule Leanler.Invariants do
     end
   end
 
+  def echo_returns_the_bytes_unchanged(call) do
+    check all(bytes <- G.bytes(), max_runs: 200) do
+      assert call.(:echo, [bytes]) == {:ok, bytes}
+    end
+  end
+
+  @doc "Lean reads every byte: reversing is exact, so a shim that drops or rewrites one is caught."
+  def reverse_reads_every_byte(call) do
+    check all(bytes <- G.bytes(), max_runs: 200) do
+      expected = bytes |> :binary.bin_to_list() |> Enum.reverse() |> :binary.list_to_bin()
+      assert call.(:reverse, [bytes]) == {:ok, expected}
+    end
+  end
+
+  def concat_joins_two_binaries_in_order(call) do
+    check all(first <- G.bytes(), second <- G.bytes(), max_runs: 200) do
+      assert call.(:concat, [first, second]) == {:ok, first <> second}
+    end
+  end
+
+  @doc "A fallible result is `{:ok, bytes}` or `{:error, message}`, the message as Lean wrote it."
+  def take_is_a_prefix_or_says_out_of_range(call) do
+    check all(bytes <- G.bytes(), count <- one_of([integer(0..80), G.u64()]), max_runs: 200) do
+      expected =
+        if count <= byte_size(bytes),
+          do: {:ok, binary_part(bytes, 0, count)},
+          else: {:error, "out_of_range"}
+
+      assert call.(:take, [count, bytes]) == expected
+    end
+  end
+
+  def decode_utf8_accepts_exactly_valid_utf8(call) do
+    check all(bytes <- one_of([G.bytes(), G.text()]), max_runs: 200) do
+      expected = if String.valid?(bytes), do: {:ok, bytes}, else: {:error, "invalid_utf8"}
+      assert call.(:decode_utf8, [bytes]) == expected
+    end
+  end
+
   @doc "A value of the wrong type is refused by name, and the next good call still works."
   def a_bad_argument_is_refused_and_does_not_poison_the_next_call(call) do
     check all(
@@ -69,7 +108,13 @@ defmodule Leanler.Invariants do
       assert call.(:even, [bad_int]) == {:error, :badarg}
       assert call.(:double, [bad_int]) == {:error, :badarg}
       assert call.(:flip, [bad_bool]) == {:error, :badarg}
+      assert call.(:echo, [bad_bin]) == {:error, :badarg}
+      assert call.(:concat, [<<0xFF>>, bad_bin]) == {:error, :badarg}
+      assert call.(:concat, [bad_bin, <<0xFF>>]) == {:error, :badarg}
+      assert call.(:take, [bad_int, <<0>>]) == {:error, :badarg}
+      assert call.(:take, [a, bad_bin]) == {:error, :badarg}
       assert call.(:add, [a, 1]) == {:ok, rem(a + 1, @mod64)}
+      assert call.(:concat, [<<0>>, <<0xFF>>]) == {:ok, <<0, 0xFF>>}
     end
   end
 
@@ -81,7 +126,12 @@ defmodule Leanler.Invariants do
         tuple({constant(:greet), fixed_list([G.text()])}),
         tuple({constant(:even), fixed_list([G.u64()])}),
         tuple({constant(:double), fixed_list([G.u64()])}),
-        tuple({constant(:flip), fixed_list([boolean()])})
+        tuple({constant(:flip), fixed_list([boolean()])}),
+        tuple({constant(:echo), fixed_list([G.bytes()])}),
+        tuple({constant(:reverse), fixed_list([G.bytes()])}),
+        tuple({constant(:concat), fixed_list([G.bytes(), G.bytes()])}),
+        tuple({constant(:take), fixed_list([integer(0..80), G.bytes()])}),
+        tuple({constant(:decode_utf8), fixed_list([G.bytes()])})
       ])
 
     check all({fun, args} <- calls, max_runs: 100) do

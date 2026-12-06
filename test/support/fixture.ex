@@ -11,7 +11,12 @@ defmodule Leanler.Fixture do
     greet: [symbol: "fixture_greet", args: [:string], returns: :string],
     even: [symbol: "fixture_even", args: [:u64], returns: :bool],
     double: [symbol: "fixture_double", args: [:nat], returns: :nat],
-    flip: [symbol: "fixture_flip", args: [:bool], returns: :bool]
+    flip: [symbol: "fixture_flip", args: [:bool], returns: :bool],
+    echo: [symbol: "fixture_echo", args: [:binary], returns: :binary],
+    reverse: [symbol: "fixture_reverse", args: [:binary], returns: :binary],
+    concat: [symbol: "fixture_concat", args: [:binary, :binary], returns: :binary],
+    take: [symbol: "fixture_take", args: [:u64, :binary], returns: {:except, :binary}],
+    decode_utf8: [symbol: "fixture_decode_utf8", args: [:binary], returns: {:except, :string}]
   ]
 
   @node_name :leanler_fixture_node
@@ -40,22 +45,28 @@ defmodule Leanler.Fixture do
     nif_priv = build(:nif, root)
     cnode_priv = build(:cnode, root)
 
-    {_, _} =
-      Code.eval_string("""
-      defmodule Leanler.Fixture.Native do
-        @on_load :load
-        def load, do: :erlang.load_nif(~c"#{Path.join(nif_priv, "leanler_fixture")}", 0)
-        def add(_, _), do: :erlang.nif_error(:not_loaded)
-        def greet(_), do: :erlang.nif_error(:not_loaded)
-        def even(_), do: :erlang.nif_error(:not_loaded)
-        def double(_), do: :erlang.nif_error(:not_loaded)
-        def flip(_), do: :erlang.nif_error(:not_loaded)
-      end
-      """)
+    {_, _} = Code.eval_string(nif_module_source(Leanler.Fixture.Native, Path.join(nif_priv, "leanler_fixture"), @exports))
 
     exe = Path.join(cnode_priv, Build.cnode_basename(:fixture))
     {:ok, _pid} = Leanler.CNode.start_link(exe, name: @node_name)
     :ok
+  end
+
+  @doc "Source of a module that loads the NIF at `library` and has a stub for every export."
+  def nif_module_source(module, library, exports) do
+    stubs =
+      Enum.map_join(exports, "\n", fn {name, spec} ->
+        params = spec |> Keyword.fetch!(:args) |> Enum.map_join(", ", fn _ -> "_" end)
+        "  def #{name}(#{params}), do: :erlang.nif_error(:not_loaded)"
+      end)
+
+    """
+    defmodule #{inspect(module)} do
+      @on_load :load
+      def load, do: :erlang.load_nif(~c"#{library}", 0)
+    #{stubs}
+    end
+    """
   end
 
   defp build(mode, root) do

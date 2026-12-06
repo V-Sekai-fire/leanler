@@ -17,6 +17,11 @@ defmodule Leanler.InvariantTest do
             :even_matches_remainder,
             :double_is_exact_or_says_too_large,
             :flip_is_an_involution,
+            :echo_returns_the_bytes_unchanged,
+            :reverse_reads_every_byte,
+            :concat_joins_two_binaries_in_order,
+            :take_is_a_prefix_or_says_out_of_range,
+            :decode_utf8_accepts_exactly_valid_utf8,
             :a_bad_argument_is_refused_and_does_not_poison_the_next_call
           ] do
         property "#{invariant}" do

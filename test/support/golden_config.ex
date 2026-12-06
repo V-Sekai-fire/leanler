@@ -13,7 +13,10 @@ defmodule Leanler.GoldenConfig do
           add: [symbol: "golden_add", args: [:u64, :u64], returns: :u64],
           greet: [symbol: "golden_greet", args: [:string], returns: :string],
           scale: [symbol: "golden_scale", args: [:nat, :bool], returns: :nat],
-          version: [symbol: "golden_version", args: [], returns: :string]
+          version: [symbol: "golden_version", args: [], returns: :string],
+          pack: [symbol: "golden_pack", args: [:binary, :u64, :binary], returns: :binary],
+          unpack: [symbol: "golden_unpack", args: [:binary], returns: {:except, :binary}],
+          name: [symbol: "golden_name", args: [:binary], returns: {:except, :string}]
         ]
       )
 
