@@ -46,5 +46,9 @@
   {:decode_utf8, ["wörld ✓ 𝄞"], {:ok, "wörld ✓ 𝄞"}},
   {:decode_utf8, [<<0xC3, 0x28>>], {:error, "invalid_utf8"}},
   {:decode_utf8, [<<0xFF>>], {:error, "invalid_utf8"}},
+  {:decode_utf8, [<<0xC0, 0x80>>], {:error, "invalid_utf8"}},
+  {:decode_utf8, [<<0xE0, 0x80, 0x80>>], {:error, "invalid_utf8"}},
+  {:decode_utf8, [<<0xF4, 0x90, 0x80, 0x80>>], {:error, "invalid_utf8"}},
+  {:decode_utf8, [<<0xED, 0xA0, 0x80>>], {:error, "invalid_utf8"}},
   {:decode_utf8, [:text], {:error, :badarg}}
 ]
