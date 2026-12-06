@@ -10,8 +10,25 @@ extern uint64_t golden_add(uint64_t , uint64_t );
 extern lean_object *golden_greet(lean_object *);
 extern lean_object *golden_scale(lean_object *, uint8_t );
 extern lean_object *golden_version(void);
+extern lean_object *golden_pack(lean_object *, uint64_t , lean_object *);
+extern lean_object *golden_unpack(lean_object *);
+extern lean_object *golden_name(lean_object *);
 extern void lean_initialize_runtime_module(void);
 extern void lean_io_mark_end_initialization(void);
+
+static inline lean_object *leanler_byte_array_from(const void *data, size_t size) {
+  lean_object *bytes = lean_alloc_sarray(1, size, size);
+  if (size > 0) memcpy(lean_sarray_cptr(bytes), data, size);
+  return bytes;
+}
+
+/* Takes the one field of Except.error (tag 0) or Except.ok (tag 1) and releases the box. */
+static inline lean_object *leanler_except_payload(lean_object *result) {
+  lean_object *payload = lean_ctor_get(result, 0);
+  lean_inc(payload);
+  lean_dec(result);
+  return payload;
+}
 
 static ERL_NIF_TERM leanler_error(ErlNifEnv *env, const char *reason) {
   return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, reason));
@@ -21,17 +38,30 @@ static ERL_NIF_TERM leanler_ok(ErlNifEnv *env, ERL_NIF_TERM value) {
   return enif_make_tuple2(env, enif_make_atom(env, "ok"), value);
 }
 
+/* Copies size bytes into a new binary, then releases their Lean owner. 0 when out of memory. */
+static inline int leanler_copy_out(ErlNifEnv *env, const void *data, size_t size, lean_object *owner, ERL_NIF_TERM *term) {
+  unsigned char *out = enif_make_new_binary(env, size, term);
+  if (out != NULL && size > 0) memcpy(out, data, size);
+  lean_dec(owner);
+  return out != NULL;
+}
+
 static ERL_NIF_TERM leanler_string(ErlNifEnv *env, lean_object *s) {
-  size_t n = lean_string_size(s) - 1;
   ERL_NIF_TERM bin;
-  unsigned char *out = enif_make_new_binary(env, n, &bin);
-  if (out == NULL) {
-    lean_dec(s);
-    return leanler_error(env, "alloc");
-  }
-  memcpy(out, lean_string_cstr(s), n);
-  lean_dec(s);
+  if (!leanler_copy_out(env, lean_string_cstr(s), lean_string_size(s) - 1, s, &bin)) return leanler_error(env, "alloc");
   return leanler_ok(env, bin);
+}
+
+static inline ERL_NIF_TERM leanler_byte_array(ErlNifEnv *env, lean_object *bytes) {
+  ERL_NIF_TERM bin;
+  if (!leanler_copy_out(env, lean_sarray_cptr(bytes), lean_sarray_size(bytes), bytes, &bin)) return leanler_error(env, "alloc");
+  return leanler_ok(env, bin);
+}
+
+static inline ERL_NIF_TERM leanler_failure(ErlNifEnv *env, lean_object *message) {
+  ERL_NIF_TERM bin;
+  if (!leanler_copy_out(env, lean_string_cstr(message), lean_string_size(message) - 1, message, &bin)) return leanler_error(env, "alloc");
+  return enif_make_tuple2(env, enif_make_atom(env, "error"), bin);
 }
 
 static ERL_NIF_TERM leanler_nat(ErlNifEnv *env, lean_object *n) {
@@ -117,12 +147,60 @@ static ERL_NIF_TERM nif_version(ErlNifEnv *env, int argc, const ERL_NIF_TERM arg
   return leanler_string(env, r);
 }
 
+static ERL_NIF_TERM nif_pack(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+  (void)argc; (void)argv;
+  ErlNifBinary a0;
+  if (!enif_inspect_binary(env, argv[0], &a0)) return leanler_error(env, "badarg");
+  ErlNifUInt64 a1;
+  if (!enif_get_uint64(env, argv[1], &a1)) return leanler_error(env, "badarg");
+  ErlNifBinary a2;
+  if (!enif_inspect_binary(env, argv[2], &a2)) return leanler_error(env, "badarg");
+  lean_object *l0 = leanler_byte_array_from(a0.data, a0.size);
+  uint64_t l1 = (uint64_t)a1;
+  lean_object *l2 = leanler_byte_array_from(a2.data, a2.size);
+  lean_object *r = golden_pack(l0, l1, l2);
+  return leanler_byte_array(env, r);
+}
+
+static ERL_NIF_TERM nif_unpack(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+  (void)argc; (void)argv;
+  ErlNifBinary a0;
+  if (!enif_inspect_binary(env, argv[0], &a0)) return leanler_error(env, "badarg");
+  lean_object *l0 = leanler_byte_array_from(a0.data, a0.size);
+  lean_object *r = golden_unpack(l0);
+  unsigned tag = lean_obj_tag(r);
+  lean_object *payload = leanler_except_payload(r);
+  switch (tag) {
+  case 0: return leanler_failure(env, payload);
+  default:
+    return leanler_byte_array(env, payload);
+  }
+}
+
+static ERL_NIF_TERM nif_name(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+  (void)argc; (void)argv;
+  ErlNifBinary a0;
+  if (!enif_inspect_binary(env, argv[0], &a0)) return leanler_error(env, "badarg");
+  lean_object *l0 = leanler_byte_array_from(a0.data, a0.size);
+  lean_object *r = golden_name(l0);
+  unsigned tag = lean_obj_tag(r);
+  lean_object *payload = leanler_except_payload(r);
+  switch (tag) {
+  case 0: return leanler_failure(env, payload);
+  default:
+    return leanler_string(env, payload);
+  }
+}
+
 
 static ErlNifFunc leanler_funcs[] = {
     {"add", 2, nif_add, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"greet", 1, nif_greet, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"scale", 2, nif_scale, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"version", 0, nif_version, ERL_NIF_DIRTY_JOB_CPU_BOUND}
+    {"version", 0, nif_version, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"pack", 3, nif_pack, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"unpack", 1, nif_unpack, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"name", 1, nif_name, ERL_NIF_DIRTY_JOB_CPU_BOUND}
 };
 
 ERL_NIF_INIT(Elixir.Golden.Native, leanler_funcs, leanler_load, NULL, NULL, NULL)

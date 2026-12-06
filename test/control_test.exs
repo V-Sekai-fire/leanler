@@ -34,6 +34,13 @@ defmodule Leanler.ControlTest do
       assert Enum.any?(text, &String.contains?(&1, <<0>>))
       assert Enum.all?(text, &String.valid?/1)
 
+      bytes = Generators.bytes() |> Enum.take(3_000)
+      assert <<>> in bytes
+      assert Generators.all_byte_values() in bytes
+      assert Enum.any?(bytes, &String.contains?(&1, <<0>>))
+      assert Enum.any?(bytes, &String.contains?(&1, <<0xFF>>))
+      assert Enum.any?(bytes, &(not String.valid?(&1)))
+
       assert Enum.all?(Enum.take(Generators.not_binary(), 500), &(not is_binary(&1)))
       assert Enum.all?(Enum.take(Generators.not_bool(), 500), &(&1 not in [true, false]))
       assert Enum.all?(Enum.take(Generators.not_u64(), 500), &(not (is_integer(&1) and &1 in 0..Generators.max64())))

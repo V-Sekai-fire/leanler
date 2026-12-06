@@ -81,7 +81,7 @@ defmodule Leanler do
         name = e.name
 
         quote do
-          @spec unquote(name)(unquote_splicing(types)) :: {:ok, unquote(ret)} | {:error, atom()}
+          @spec unquote(name)(unquote_splicing(types)) :: {:ok, unquote(ret)} | {:error, unquote(error_spec(e.returns))}
           def unquote(name)(unquote_splicing(vars)), do: :erlang.nif_error(:not_loaded)
         end
       end
@@ -116,7 +116,7 @@ defmodule Leanler do
         name = e.name
 
         quote do
-          @spec unquote(name)(unquote_splicing(types)) :: {:ok, unquote(ret)} | {:error, atom()}
+          @spec unquote(name)(unquote_splicing(types)) :: {:ok, unquote(ret)} | {:error, unquote(error_spec(e.returns))}
           def unquote(name)(unquote_splicing(vars)),
             do: Leanler.CNode.call(__MODULE__, unquote(name), [unquote_splicing(vars)])
         end
@@ -143,7 +143,13 @@ defmodule Leanler do
   end
 
   defp spec_type(:string), do: quote(do: binary())
+  defp spec_type(:binary), do: quote(do: binary())
+  defp spec_type({:except, inner}), do: spec_type(inner)
   defp spec_type(:nat), do: quote(do: non_neg_integer())
   defp spec_type(:u64), do: quote(do: non_neg_integer())
   defp spec_type(:bool), do: quote(do: boolean())
+
+  # Lean's own error message stays a binary: an atom per message would grow the atom table.
+  defp error_spec({:except, _inner}), do: quote(do: atom() | binary())
+  defp error_spec(_type), do: quote(do: atom())
 end

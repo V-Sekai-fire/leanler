@@ -6,13 +6,7 @@ defmodule LeanlerTest do
   doctest Leanler.Config
   doctest Leanler.Lake
 
-  @exports [
-    add: [symbol: "fixture_add", args: [:u64, :u64], returns: :u64],
-    greet: [symbol: "fixture_greet", args: [:string], returns: :string],
-    even: [symbol: "fixture_even", args: [:u64], returns: :bool],
-    double: [symbol: "fixture_double", args: [:nat], returns: :nat],
-    flip: [symbol: "fixture_flip", args: [:bool], returns: :bool]
-  ]
+  @exports Leanler.Fixture.exports()
 
   defp opts(extra \\ []) do
     Keyword.merge(
@@ -50,6 +44,21 @@ defmodule LeanlerTest do
       assert msg =~ ":mode must be"
     end
 
+    test "a binary is an argument and a result; a fallible result is a result only" do
+      binary = [f: [symbol: "x", args: [:binary, :binary], returns: :binary]]
+      assert {:ok, %Config{exports: [%{args: [:binary, :binary], returns: :binary}]}} = Config.parse(opts(exports: binary))
+
+      for inner <- [:binary, :string] do
+        fallible = [f: [symbol: "x", args: [:u64], returns: {:except, inner}]]
+        assert {:ok, %Config{exports: [%{returns: {:except, ^inner}}]}} = Config.parse(opts(exports: fallible))
+      end
+
+      assert {:error, msg} = Config.parse(opts(exports: [f: [symbol: "x", args: [{:except, :binary}], returns: :binary]]))
+      assert msg =~ ":args must be drawn from"
+      assert {:error, msg} = Config.parse(opts(exports: [f: [symbol: "x", args: [], returns: {:except, :u64}]]))
+      assert msg =~ ":returns must be"
+    end
+
     test "a C node needs no module name" do
       assert {:ok, %Config{mode: :cnode}} = Config.parse(opts(mode: :cnode) |> Keyword.delete(:module))
     end
@@ -83,6 +92,21 @@ defmodule LeanlerTest do
       c_source = Gen.cnode(c, r)
       for e <- c.exports, do: assert(c_source =~ ~s|strcmp(fun, "#{e.name}") == 0|)
       assert c_source =~ "ei_connect_xinit"
+    end
+
+    test "a binary crosses as a ByteArray, and the C node reads it as ERL_BINARY_EXT", %{config: c, roots: r} do
+      nif = Gen.nif(c, r)
+      cnode = Gen.cnode(c, r)
+      assert nif =~ "extern lean_object *fixture_echo(lean_object *);"
+      assert nif =~ "lean_alloc_sarray(1, "
+      assert cnode =~ "ERL_BINARY_EXT"
+      assert cnode =~ "ei_x_encode_binary(out, lean_sarray_cptr("
+      refute cnode =~ ~r/ei_(x_)?encode_string/
+    end
+
+    test "only the C node exits on a Lean panic", %{config: c, roots: r} do
+      assert Gen.cnode(c, r) =~ "lean_set_exit_on_panic(true);"
+      refute Gen.nif(c, r) =~ "lean_set_exit_on_panic"
     end
 
     test "no generated code raises into the VM", %{config: c, roots: r} do

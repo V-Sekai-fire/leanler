@@ -9,13 +9,9 @@ defmodule Leanler.E2ETest do
   # The NIF module is compiled by the test itself, after this file.
   @compile {:no_warn_undefined, Leanler.E2ETest.Native}
 
-  @exports [
-    add: [symbol: "fixture_add", args: [:u64, :u64], returns: :u64],
-    greet: [symbol: "fixture_greet", args: [:string], returns: :string],
-    even: [symbol: "fixture_even", args: [:u64], returns: :bool],
-    double: [symbol: "fixture_double", args: [:nat], returns: :nat],
-    flip: [symbol: "fixture_flip", args: [:bool], returns: :bool]
-  ]
+  # `panics` is bound here only: a panic stops the node that runs it.
+  @exports Leanler.Fixture.exports() ++
+             [panics: [symbol: "fixture_panics", args: [:binary], returns: :binary]]
 
   defp config(mode) do
     {:ok, c} =
@@ -58,10 +54,18 @@ defmodule Leanler.E2ETest do
     assert {:ok, false} = call.(:flip, [true])
     # wraps like UInt64
     assert {:ok, 0} = call.(:add, [18_446_744_073_709_551_615, 1])
+    assert {:ok, <<0, 0xFF, 0xC3>>} = call.(:echo, [<<0, 0xFF, 0xC3>>])
+    assert {:ok, <<0xFF, 0>>} = call.(:reverse, [<<0, 0xFF>>])
+    assert {:ok, <<1, 2, 3>>} = call.(:concat, [<<1>>, <<2, 3>>])
+    assert {:ok, <<0xFE>>} = call.(:take, [1, <<0xFE, 0xFF>>])
+    assert {:error, "out_of_range"} = call.(:take, [3, <<0xFE, 0xFF>>])
+    assert {:error, "invalid_utf8"} = call.(:decode_utf8, [<<0xFF>>])
 
     assert {:error, :badarg} = call.(:add, [1, :two])
     assert {:error, :badarg} = call.(:greet, [123])
     assert {:error, :badarg} = call.(:flip, [:maybe])
+    assert {:error, :badarg} = call.(:echo, [~c"bytes"])
+    assert {:error, :badarg} = call.(:concat, [<<1>>, :two])
     assert {:error, :badarity} = call.(:add, [1])
     assert {:error, :undef} = call.(:nope, [])
 
@@ -78,17 +82,7 @@ defmodule Leanler.E2ETest do
     assert {:ok, :built} = Build.run(config(:nif), app: :e2e, build_path: build, priv: priv, log: fn _ -> :ok end)
 
     # The NIF binds to the module name it was compiled for, so load it from a module of that name.
-    Code.compile_string("""
-    defmodule Leanler.E2ETest.Native do
-      @on_load :load
-      def load, do: :erlang.load_nif(~c"#{Path.join(priv, "leanler_e2e")}", 0)
-      def add(_, _), do: :erlang.nif_error(:not_loaded)
-      def greet(_), do: :erlang.nif_error(:not_loaded)
-      def even(_), do: :erlang.nif_error(:not_loaded)
-      def double(_), do: :erlang.nif_error(:not_loaded)
-      def flip(_), do: :erlang.nif_error(:not_loaded)
-    end
-    """)
+    Code.compile_string(Leanler.Fixture.nif_module_source(Leanler.E2ETest.Native, Path.join(priv, "leanler_e2e"), @exports))
 
     alias Leanler.E2ETest.Native
     assert {:ok, 42} = Native.add(20, 22)
@@ -100,6 +94,11 @@ defmodule Leanler.E2ETest do
     assert {:error, :badarg} = Native.add(-1, 2)
     assert {:error, :badarg} = Native.greet(:atom)
     assert {:error, :badarg} = Native.flip(1)
+    assert {:ok, <<0xFF, 0>>} = Native.reverse(<<0, 0xFF>>)
+    assert {:ok, <<1, 2, 3>>} = Native.concat(<<1>>, <<2, 3>>)
+    assert {:error, "out_of_range"} = Native.take(3, <<0xFE>>)
+    assert {:error, :badarg} = Native.echo(<<1::3>>)
+    assert {:error, :badarg} = Native.concat(<<1>>, 2)
 
     results =
       1..16
@@ -107,6 +106,30 @@ defmodule Leanler.E2ETest do
       |> Enum.map(fn {:ok, r} -> r end)
 
     assert Enum.all?(Enum.with_index(results, 1), fn {r, i} -> r == for(n <- 1..2_000, do: {:ok, n + i}) end)
+  end
+
+  @tag :capture_log
+  test "a Lean panic in a C node costs that node only, and its supervisor restarts it" do
+    build = tmp("panic_build")
+    priv = tmp("panic_priv")
+    assert {:ok, :built} = Build.run(config(:cnode), app: :e2e, build_path: build, priv: priv, log: fn _ -> :ok end)
+
+    if not Node.alive?(), do: {:ok, _} = Node.start(:leanler_e2e, :shortnames)
+    exe = Path.join(priv, Build.cnode_basename(:e2e))
+    name = :leanler_e2e_panicking_node
+    child = %{id: name, start: {Leanler.CNode, :start_link, [exe, [name: name]]}}
+    {:ok, supervisor} = Supervisor.start_link([child], strategy: :one_for_one)
+
+    call = &Leanler.CNode.call(name, &1, &2)
+    first = Process.whereis(name)
+    assert {:ok, <<0xFF, 0>>} = call.(:reverse, [<<0, 0xFF>>])
+    assert {:error, :noproc} = call.(:panics, [<<1, 2, 3>>])
+
+    assert eventually(fn -> Process.whereis(name) not in [nil, first] end)
+    assert {:ok, <<0, 0xFF>>} = call.(:echo, [<<0, 0xFF>>])
+    assert {:ok, 3} = Leanler.Fixture.cnode(:add, [1, 2])
+    assert {:ok, 3} = Leanler.Fixture.nif(:add, [1, 2])
+    Supervisor.stop(supervisor)
   end
 
   test "a missing module is reported by name, not as a crash" do

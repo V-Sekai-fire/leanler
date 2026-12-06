@@ -9,6 +9,7 @@ defmodule Leanler.Gen do
   | Leanler type | Erlang term                      | Lean / C                |
   | ------------ | -------------------------------- | ----------------------- |
   | `:string`    | binary (UTF-8)                   | `String`, `lean_object*`|
+  | `:binary`    | binary (any bytes)               | `ByteArray`, `lean_object*` |
   | `:nat`       | non-negative integer below 2^64  | `Nat`, `lean_object*`   |
   | `:u64`       | non-negative integer below 2^64  | `UInt64`                |
   | `:bool`      | `true` or `false`                | `Bool`, `uint8_t`       |
@@ -16,6 +17,13 @@ defmodule Leanler.Gen do
   A call answers `{:ok, value}` or `{:error, reason}`. A bad argument is `{:error, :badarg}`; the
   generated code never raises into the VM. A `Nat` result of 2^63 or more is
   `{:error, :nat_too_large}`.
+
+  A result of `{:except, :binary}` or `{:except, :string}` is a Lean `Except String _`:
+  `Except.ok v` answers `{:ok, v}` and `Except.error message` answers `{:error, message}`, the
+  message a binary. Leanler's own refusals stay atoms, so the two never collide.
+
+  The C node carries a `:binary` as an `ei` binary (`ERL_BINARY_EXT`) in both directions, and it
+  exits on a Lean `panic!`, so a panic costs that process and never a wrong answer.
   """
 
   alias Leanler.Config
@@ -41,6 +49,8 @@ defmodule Leanler.Gen do
 
     #{lean_decls(config, roots)}
 
+    #{lean_helpers()}
+
     static ERL_NIF_TERM leanler_error(ErlNifEnv *env, const char *reason) {
       return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, reason));
     }
@@ -49,17 +59,30 @@ defmodule Leanler.Gen do
       return enif_make_tuple2(env, enif_make_atom(env, "ok"), value);
     }
 
+    /* Copies size bytes into a new binary, then releases their Lean owner. 0 when out of memory. */
+    static inline int leanler_copy_out(ErlNifEnv *env, const void *data, size_t size, lean_object *owner, ERL_NIF_TERM *term) {
+      unsigned char *out = enif_make_new_binary(env, size, term);
+      if (out != NULL && size > 0) memcpy(out, data, size);
+      lean_dec(owner);
+      return out != NULL;
+    }
+
     static ERL_NIF_TERM leanler_string(ErlNifEnv *env, lean_object *s) {
-      size_t n = lean_string_size(s) - 1;
       ERL_NIF_TERM bin;
-      unsigned char *out = enif_make_new_binary(env, n, &bin);
-      if (out == NULL) {
-        lean_dec(s);
-        return leanler_error(env, "alloc");
-      }
-      memcpy(out, lean_string_cstr(s), n);
-      lean_dec(s);
+      if (!leanler_copy_out(env, lean_string_cstr(s), lean_string_size(s) - 1, s, &bin)) return leanler_error(env, "alloc");
       return leanler_ok(env, bin);
+    }
+
+    static inline ERL_NIF_TERM leanler_byte_array(ErlNifEnv *env, lean_object *bytes) {
+      ERL_NIF_TERM bin;
+      if (!leanler_copy_out(env, lean_sarray_cptr(bytes), lean_sarray_size(bytes), bytes, &bin)) return leanler_error(env, "alloc");
+      return leanler_ok(env, bin);
+    }
+
+    static inline ERL_NIF_TERM leanler_failure(ErlNifEnv *env, lean_object *message) {
+      ERL_NIF_TERM bin;
+      if (!leanler_copy_out(env, lean_string_cstr(message), lean_string_size(message) - 1, message, &bin)) return leanler_error(env, "alloc");
+      return enif_make_tuple2(env, enif_make_atom(env, "error"), bin);
     }
 
     static ERL_NIF_TERM leanler_nat(ErlNifEnv *env, lean_object *n) {
@@ -115,6 +138,8 @@ defmodule Leanler.Gen do
 
     #{lean_decls(config, roots)}
 
+    #{lean_helpers()}
+
     #{lean_init(config, roots)}
 
     /* A crash in Lean or in this shim reports itself on stderr (the owner logs it) instead of
@@ -154,6 +179,33 @@ defmodule Leanler.Gen do
       }
       cn_ok_open(out);
       ei_x_encode_ulonglong(out, (unsigned long long)lean_unbox(n));
+    }
+
+    static inline void cn_byte_array(ei_x_buff *out, lean_object *bytes) {
+      cn_ok_open(out);
+      ei_x_encode_binary(out, lean_sarray_cptr(bytes), (long)lean_sarray_size(bytes));
+      lean_dec(bytes);
+    }
+
+    static inline void cn_failure(ei_x_buff *out, lean_object *message) {
+      ei_x_encode_tuple_header(out, 2);
+      ei_x_encode_atom(out, "error");
+      ei_x_encode_binary(out, lean_string_cstr(message), (long)(lean_string_size(message) - 1));
+      lean_dec(message);
+    }
+
+    /* Decodes a binary argument straight into a ByteArray, with no second copy. NULL on a type
+       mismatch. ei reports the size as an int, so 2 GiB - 1 is the ceiling. */
+    static inline lean_object *cn_byte_array_argument(const char *buf, int *idx) {
+      int type = 0, size = 0;
+      long length = 0;
+      if (ei_get_type(buf, idx, &type, &size) != 0 || type != ERL_BINARY_EXT || size < 0) return NULL;
+      lean_object *bytes = lean_alloc_sarray(1, (size_t)size, (size_t)size);
+      if (ei_decode_binary(buf, idx, lean_sarray_cptr(bytes), &length) != 0 || length != size) {
+        lean_dec(bytes);
+        return NULL;
+      }
+      return bytes;
     }
 
     /* Reads a binary argument into a NUL-free heap copy. NULL on a type mismatch. */
@@ -213,6 +265,9 @@ defmodule Leanler.Gen do
         fprintf(stderr, "leanler: Lean initialization failed\\n");
         return 3;
       }
+      /* Lean's panic! returns a default value and goes on, which would be a wrong answer sent
+         back as {ok, _}. In its own process the safe answer is to stop; the owner restarts it. */
+      lean_set_exit_on_panic(true);
       ei_init();
       ei_cnode ec;
       if (ei_connect_xinit(&ec, at + 1, alive, thisnode, NULL, cookie, 0) < 0) {
@@ -286,6 +341,8 @@ defmodule Leanler.Gen do
   end
 
   defp c_type(:string), do: "lean_object *"
+  defp c_type(:binary), do: "lean_object *"
+  defp c_type({:except, _inner}), do: "lean_object *"
   defp c_type(:nat), do: "lean_object *"
   defp c_type(:u64), do: "uint64_t "
   defp c_type(:bool), do: "uint8_t "
@@ -303,6 +360,24 @@ defmodule Leanler.Gen do
       end)
 
     inits <> "\n" <> exports <> "\nextern void lean_initialize_runtime_module(void);\nextern void lean_io_mark_end_initialization(void);"
+  end
+
+  defp lean_helpers do
+    """
+    static inline lean_object *leanler_byte_array_from(const void *data, size_t size) {
+      lean_object *bytes = lean_alloc_sarray(1, size, size);
+      if (size > 0) memcpy(lean_sarray_cptr(bytes), data, size);
+      return bytes;
+    }
+
+    /* Takes the one field of Except.error (tag 0) or Except.ok (tag 1) and releases the box. */
+    static inline lean_object *leanler_except_payload(lean_object *result) {
+      lean_object *payload = lean_ctor_get(result, 0);
+      lean_inc(payload);
+      lean_dec(result);
+      return payload;
+    }\
+    """
   end
 
   defp init_params(1), do: "uint8_t builtin"
@@ -347,7 +422,7 @@ defmodule Leanler.Gen do
       e.args
       |> Enum.with_index()
       |> Enum.map_join("\n", fn
-        {:string, i} ->
+        {t, i} when t in [:string, :binary] ->
           "  ErlNifBinary a#{i};\n  if (!enif_inspect_binary(env, argv[#{i}], &a#{i})) return leanler_error(env, \"badarg\");"
 
         {t, i} when t in [:nat, :u64] ->
@@ -364,6 +439,9 @@ defmodule Leanler.Gen do
         {:string, i} ->
           "  lean_object *l#{i} = lean_mk_string_from_bytes(a#{i}.size == 0 ? \"\" : (const char *)a#{i}.data, a#{i}.size);"
 
+        {:binary, i} ->
+          "  lean_object *l#{i} = leanler_byte_array_from(a#{i}.data, a#{i}.size);"
+
         {:nat, i} ->
           "  lean_object *l#{i} = lean_uint64_to_nat((uint64_t)a#{i});"
 
@@ -378,17 +456,13 @@ defmodule Leanler.Gen do
 
     result =
       case e.returns do
-        :string ->
-          "  return leanler_string(env, r);"
+        {:except, inner} ->
+          "  unsigned tag = lean_obj_tag(r);\n  lean_object *payload = leanler_except_payload(r);\n" <>
+            "  switch (tag) {\n  case 0: return leanler_failure(env, payload);\n  default:\n  " <>
+            nif_object_result(inner, "payload") <> "\n  }"
 
-        :nat ->
-          "  return leanler_nat(env, r);"
-
-        :u64 ->
-          "  return leanler_ok(env, enif_make_uint64(env, (ErlNifUInt64)r));"
-
-        :bool ->
-          "  return leanler_ok(env, enif_make_atom(env, r ? \"true\" : \"false\"));"
+        type ->
+          nif_object_result(type, "r")
       end
 
     """
@@ -402,6 +476,14 @@ defmodule Leanler.Gen do
     """
   end
 
+  defp nif_object_result(:string, value), do: "  return leanler_string(env, #{value});"
+  defp nif_object_result(:binary, value), do: "  return leanler_byte_array(env, #{value});"
+  defp nif_object_result(:nat, value), do: "  return leanler_nat(env, #{value});"
+  defp nif_object_result(:u64, value), do: "  return leanler_ok(env, enif_make_uint64(env, (ErlNifUInt64)#{value}));"
+
+  defp nif_object_result(:bool, value),
+    do: "  return leanler_ok(env, enif_make_atom(env, #{value} ? \"true\" : \"false\"));"
+
   # -- C node ---------------------------------------------------------------------------------
 
   defp cnode_function(e) do
@@ -413,6 +495,9 @@ defmodule Leanler.Gen do
       |> Enum.map_join("\n", fn
         {:string, i} ->
           "  long len#{i} = 0;\n  char *a#{i} = cn_binary(buf, &idx, &len#{i});\n  if (a#{i} == NULL) { #{free_prior(i, e.args)} cn_error(out, \"badarg\"); return; }"
+
+        {:binary, i} ->
+          "  lean_object *a#{i} = cn_byte_array_argument(buf, &idx);\n  if (a#{i} == NULL) { #{free_prior(i, e.args)} cn_error(out, \"badarg\"); return; }"
 
         {t, i} when t in [:nat, :u64] ->
           "  unsigned long long a#{i} = 0;\n  if (ei_decode_ulonglong(buf, &idx, &a#{i}) != 0) { #{free_prior(i, e.args)} cn_error(out, \"badarg\"); return; }"
@@ -428,6 +513,9 @@ defmodule Leanler.Gen do
         {:string, i} ->
           "  lean_object *l#{i} = lean_mk_string_from_bytes(a#{i}, (size_t)len#{i});\n  free(a#{i});"
 
+        {:binary, i} ->
+          "  lean_object *l#{i} = a#{i};"
+
         {:nat, i} ->
           "  lean_object *l#{i} = lean_uint64_to_nat((uint64_t)a#{i});"
 
@@ -442,17 +530,13 @@ defmodule Leanler.Gen do
 
     result =
       case e.returns do
-        :string ->
-          "  cn_string(out, r);"
+        {:except, inner} ->
+          "  unsigned tag = lean_obj_tag(r);\n  lean_object *payload = leanler_except_payload(r);\n" <>
+            "  switch (tag) {\n  case 0: cn_failure(out, payload); break;\n  default:\n  " <>
+            cnode_object_result(inner, "payload") <> " break;\n  }"
 
-        :nat ->
-          "  cn_nat(out, r);"
-
-        :u64 ->
-          "  cn_ok_open(out);\n  ei_x_encode_ulonglong(out, (unsigned long long)r);"
-
-        :bool ->
-          "  cn_ok_open(out);\n  ei_x_encode_boolean(out, r ? 1 : 0);"
+        type ->
+          cnode_object_result(type, "r")
       end
 
     """
@@ -466,10 +550,22 @@ defmodule Leanler.Gen do
     """
   end
 
+  defp cnode_object_result(:string, value), do: "  cn_string(out, #{value});"
+  defp cnode_object_result(:binary, value), do: "  cn_byte_array(out, #{value});"
+  defp cnode_object_result(:nat, value), do: "  cn_nat(out, #{value});"
+  defp cnode_object_result(:u64, value), do: "  cn_ok_open(out);\n  ei_x_encode_ulonglong(out, (unsigned long long)#{value});"
+  defp cnode_object_result(:bool, value), do: "  cn_ok_open(out);\n  ei_x_encode_boolean(out, #{value} ? 1 : 0);"
+
+  # A later argument that fails to decode releases the ones already decoded.
   defp free_prior(i, args) do
     args
     |> Enum.with_index()
-    |> Enum.filter(fn {t, j} -> j < i and t == :string end)
-    |> Enum.map_join(" ", fn {_t, j} -> "free(a#{j});" end)
+    |> Enum.take(i)
+    |> Enum.flat_map(fn
+      {:string, j} -> ["free(a#{j});"]
+      {:binary, j} -> ["lean_dec(a#{j});"]
+      {_scalar, _j} -> []
+    end)
+    |> Enum.join(" ")
   end
 end

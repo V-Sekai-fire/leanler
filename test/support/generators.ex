@@ -42,6 +42,23 @@ defmodule Leanler.Generators do
     |> map(&List.to_string/1)
   end
 
+  @doc """
+  Raw bytes, mostly not UTF-8: the empty binary, 0x00, 0xFF, the 256 byte values in order, a
+  truncated UTF-8 sequence, and random binaries.
+  """
+  def bytes do
+    frequency([
+      {1, constant(<<>>)},
+      {1, constant(<<0>>)},
+      {1, constant(<<0xFF>>)},
+      {1, constant(all_byte_values())},
+      {1, constant(<<"wörld"::binary, 0xC3>>)},
+      {6, binary(max_length: 64)}
+    ])
+  end
+
+  def all_byte_values, do: :binary.list_to_bin(Enum.to_list(0..255))
+
   @doc "Anything but a binary."
   def not_binary do
     one_of([
@@ -72,14 +89,17 @@ defmodule Leanler.Generators do
     one_of([integer(), float(), binary(), atom(:alphanumeric) |> filter(&(&1 not in [true, false]))])
   end
 
-  @doc "A valid export type name."
-  def type, do: member_of([:string, :nat, :u64, :bool])
+  @doc "A valid argument type name."
+  def type, do: member_of([:string, :nat, :u64, :bool, :binary])
+
+  @doc "A valid result type: an argument type or a fallible result."
+  def return_type, do: one_of([type(), member_of([{:except, :binary}, {:except, :string}])])
 
   @doc "A valid list of exports for `Leanler.Config`, with distinct names and symbols."
   def exports do
     gen all(
           n <- integer(1..6),
-          types <- list_of(tuple({list_of(type(), max_length: 4), type()}), length: n)
+          types <- list_of(tuple({list_of(type(), max_length: 4), return_type()}), length: n)
         ) do
       for {{args, ret}, i} <- Enum.with_index(types) do
         {:"fn_#{i}", [symbol: "lean_sym_#{i}", args: args, returns: ret]}
